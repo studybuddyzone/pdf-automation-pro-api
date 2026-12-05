@@ -45,7 +45,14 @@ class HttpxFetcher:
         return Resp(url, 0, {}, None, "too many redirects")
 
     async def get(self, url, guard, max_bytes, force_text=False):
-        return await self._req("GET", url, guard, max_bytes, force_text)
+        import asyncio
+        r = None
+        for attempt in range(3):  # retry timeouts / connection errors / 502-504 with backoff
+            r = await self._req("GET", url, guard, max_bytes, force_text)
+            transient = (r.status == 0 and r.error and any(k in r.error for k in ("Timeout", "Connect", "Read", "Remote", "Network"))) or r.status in (502, 504)
+            if not transient: break
+            await asyncio.sleep(1.5 * (attempt + 1))
+        return r
 
     async def head(self, url, guard):
         r = await self._req("HEAD", url, guard)

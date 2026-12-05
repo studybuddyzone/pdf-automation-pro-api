@@ -26,5 +26,7 @@ class Settings:
     job_stale_min = _i("JOB_STALE_MIN", 30)                 # running jobs older than this are cancelled
     serper_api_key = os.getenv("SERPER_API_KEY", "")        # optional server-side key for Google mode
     google_respect_robots = _b("GOOGLE_RESPECT_ROBOTS", False)
+    # Hosts you own / have written permission to scan. robots.txt is not applied to these (and subdomains).
+    trusted_hosts = [h.strip().lower().removeprefix("www.") for h in os.getenv("TRUSTED_HOSTS", "").split(",") if h.strip()]
 
 settings = Settings()

@@ -52,6 +52,16 @@ def extract(html: str, base: str):
     return list(dict.fromkeys(pages)), list(dict.fromkeys(pdfs))
 
 
+def extract_scripts(html: str, base: str):
+    """Same-origin <script src> files (PDF links are often hidden in JS bundles / JSON config)."""
+    soup = BeautifulSoup(html, "html.parser")
+    out = []
+    for t in soup.find_all("script", src=True):
+        u = urljoin(base, t["src"].strip())
+        if urlsplit(u).scheme in ("http", "https") and urlsplit(u).path.lower().endswith((".js", ".json", ".mjs")): out.append(u)
+    return list(dict.fromkeys(out))
+
+
 class ScanJob:
     def __init__(self, scan_id, url, fetcher, depth=2, max_pages=100, delay_ms=1000, allow_private=None):
         self.id, self.url, self.fetcher = scan_id, safety.normalize(url), fetcher
@@ -65,6 +75,7 @@ class ScanJob:
         self.created = time.time()
         self._run_gate = asyncio.Event(); self._run_gate.set()
         self._robots, self._last = {}, 0.0
+        self._js_seen, self.max_js = set(), 15
         self.task: Optional[asyncio.Task] = None
 
     # ---- public API ----
@@ -80,9 +91,22 @@ class ScanJob:
                 "pdfs_found": len(self.pdfs), "duplicates": sum(p["status"] == "duplicate" for p in self.pdfs.values()),
                 "log": out, "log_cursor": len(self.logs)}
 
-    def results(self, status=None):
-        return {"scan_id": self.id, "state": self.state,
-                "pdfs": [p for p in self.pdfs.values() if not status or p["status"] == status]}
+    def results(self, status=None, q=None, min_kb=None, max_kb=None):
+        ql = (q or "").strip().lower()
+        def ok(p):
+            if status and p["status"] != status: return False
+            if ql and ql not in p["filename"].lower() and ql not in p["url"].lower(): return False
+            if min_kb is not None and (p["size"] is None or p["size"] < min_kb * 1024): return False
+            if max_kb is not None and (p["size"] is None or p["size"] > max_kb * 1024): return False
+            return True
+        return {"scan_id": self.id, "state": self.state, "pdfs": [p for p in self.pdfs.values() if ok(p)]}
+
+    def export_csv(self):
+        import csv, io
+        buf = io.StringIO(); w = csv.writer(buf)
+        w.writerow(["filename", "url", "found_on", "size_bytes", "status", "error"])
+        for p in self.pdfs.values(): w.writerow([p["filename"], p["url"], p["source_url"], p["size"] or "", p["status"], p["error"] or ""])
+        return "\ufeff" + buf.getvalue()  # BOM so Excel shows Hindi filenames correctly
 
     def start(self):
         self.task = asyncio.create_task(self._main())
@@ -115,17 +139,45 @@ class ScanJob:
 
     async def _allowed(self, url):
         p = urlsplit(url); origin = f"{p.scheme}://{p.netloc}"
+        h = (p.hostname or "").lower().removeprefix("www.")
+        if any(h == t or h.endswith("." + t) for t in settings.trusted_hosts):
+            return True, 0  # owner-permitted host (TRUSTED_HOSTS): robots.txt not applied
         if origin not in self._robots:
             await self._throttle()
             r = await self.fetcher.get(origin + "/robots.txt", self._guard, 500_000, True)
             rp = RobotFileParser()
             if r.status == 200 and r.text is not None: rp.parse(r.text.splitlines())
-            elif r.status in (401, 403) or r.status >= 500 or r.error: rp.disallow_all = True
+            elif r.status >= 500 or r.error: rp.disallow_all = True  # RFC 9309: 5xx/unreachable = stay away; 4xx (incl. 401/403) = no robots file = allowed
             else: rp.allow_all = True
             self._robots[origin] = rp
             self.log(f"robots.txt for {p.netloc}: {'blocks everything' if rp.disallow_all else 'loaded' if r.status == 200 else 'none (allowed)'}")
         rp = self._robots[origin]
         return rp.can_fetch(settings.user_agent, url), (rp.crawl_delay(settings.user_agent) or 0)
+
+    async def _sitemap_phase(self):
+        """Read sitemap(s) listed in robots.txt (or /sitemap.xml): finds PDFs and pages a link-crawl misses. robots.txt still applies."""
+        origin = f"{urlsplit(self.url).scheme}://{urlsplit(self.url).netloc}"
+        await self._allowed(self.url)  # makes sure robots.txt for this origin is loaded
+        rp = self._robots.get(origin)
+        todo = list(dict.fromkeys((rp.site_maps() if rp and hasattr(rp, "site_maps") else None) or [origin + "/sitemap.xml"]))
+        done, pages_found, pdfs_found = 0, [], 0
+        while todo and done < 20:
+            sm = todo.pop(0); done += 1
+            if not safety.same_site(sm, self.url): continue
+            ok, cdelay = await self._allowed(sm)
+            if not ok: continue
+            await self._throttle(cdelay)
+            r = await self.fetcher.get(sm, self._guard, 5_000_000, True)
+            if r.status != 200 or not r.text: continue
+            is_index = "<sitemapindex" in r.text[:2000].lower()
+            for loc in re.findall(r"<loc>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)", r.text, re.I):
+                loc = loc.replace("&amp;", "&")
+                if not safety.same_site(loc, self.url): continue
+                if is_index: todo.append(loc)
+                elif _looks_pdf(loc): self._add_pdf(loc, sm); pdfs_found += 1
+                else: pages_found.append(loc)
+        if done: self.log(f"Sitemap: {pdfs_found} PDF link(s), {len(pages_found)} page(s) discovered")
+        return pages_found
 
     def _add_pdf(self, url, source):
         key = safety.normalize(url)
@@ -162,6 +214,12 @@ class ScanJob:
             self.state = "running"; self.log(f"Scan started: {self.url} (depth {self.depth}, max {self.max_pages} pages)")
             validate = await self._guard(self.url)
             queue, self.seen = deque([(self.url, 0, self.url)]), {self.url}
+            try:
+                for u in await self._sitemap_phase():
+                    k = safety.normalize(u)
+                    if k not in self.seen: self.seen.add(k); queue.append((k, self.depth, self.url))
+            except asyncio.CancelledError: raise
+            except Exception as e: self.log(f"Sitemap skipped: {type(e).__name__}", "warn")
             while queue and self.scanned < self.max_pages:
                 url, d, parent = queue.popleft()
                 ok, cdelay = await self._allowed(url)
@@ -181,6 +239,19 @@ class ScanJob:
                 elif r.text is not None:
                     links, pdfs = extract(r.text, r.url)
                     for u in pdfs: self._add_pdf(u, r.url)
+                    for js in extract_scripts(r.text, r.url):
+                        if js in self._js_seen or len(self._js_seen) >= self.max_js or not safety.same_site(js, self.url): continue
+                        self._js_seen.add(js)
+                        okj, cdj = await self._allowed(js)
+                        if not okj: continue
+                        await self._throttle(cdj)
+                        rj = await self.fetcher.get(js, self._guard, settings.max_html_bytes, True)
+                        if rj.status == 200 and rj.text:
+                            found = [(m.group(1) or m.group(0)) for m in PDF_IN_TEXT.finditer(rj.text)]
+                            for raw in found:
+                                uj = urljoin(js, raw)
+                                if urlsplit(uj).scheme in ("http", "https"): self._add_pdf(uj, js)
+                            if found: self.log(f"Script {js.rsplit('/', 1)[-1]}: {len(found)} PDF reference(s)")
                     for u, doc_like in links:
                         k = safety.normalize(u)
                         if k in self.seen or not safety.same_site(k, self.url): continue

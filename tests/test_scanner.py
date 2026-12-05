@@ -97,3 +97,48 @@ class T(unittest.TestCase):
         self.assertEqual([u for u, _ in pages], ["http://s.test/p"]); self.assertEqual(pdfs, ["http://s.test/f.PDF?dl=1"])
 
 if __name__ == "__main__": unittest.main()
+
+
+class StubSiteFetcher:
+    """Serves robots.txt with a Sitemap line, a sitemap index, a sitemap and one page - no network."""
+    FILES = {
+        "/robots.txt": "User-agent: *\nDisallow: /private/\nSitemap: https://s.example/sm-index.xml\n",
+        "/sm-index.xml": "<sitemapindex><sitemap><loc>https://s.example/sm1.xml</loc></sitemap></sitemapindex>",
+        "/sm1.xml": "<urlset><url><loc>https://s.example/docs/hidden.pdf</loc></url><url><loc>https://s.example/page2</loc></url>"
+                    "<url><loc>https://other.example/x.pdf</loc></url></urlset>",
+        "/": "<p>no links</p>", "/page2": '<a href="/docs/two.pdf">t</a>',
+    }
+    async def get(self, url, guard, max_bytes, force_text=False):
+        from urllib.parse import urlsplit
+        p = urlsplit(url).path or "/"
+        if p in self.FILES: return Resp(url, 200, {"content-type": "text/xml" if p.endswith(".xml") else "text/html" if p != "/robots.txt" else "text/plain"}, self.FILES[p])
+        return Resp(url, 404, {})
+    async def head(self, url, guard):
+        return Resp(url, 200, {"content-type": "application/pdf", "content-length": "100"})
+
+
+class SitemapTest(unittest.TestCase):
+    def test_sitemap_finds_hidden_pdfs(self):
+        async def go():
+            j = ScanJob("s1", "https://s.example/", StubSiteFetcher(), depth=1, max_pages=20, delay_ms=0, allow_private=True)
+            j.delay = 0; j.start(); await j.task; return j
+        j = asyncio.run(go()); names = {p["filename"] for p in j.pdfs.values()}
+        self.assertEqual(j.state, "done")
+        self.assertIn("hidden.pdf", names)      # from sitemap
+        self.assertIn("two.pdf", names)         # page only reachable via sitemap
+        self.assertNotIn("x.pdf", names)        # off-site ignored
+
+
+class JsAndExportTest(unittest.TestCase):
+    def test_js_pdf_and_csv_and_filters(self):
+        class F(StubSiteFetcher):
+            FILES = {"/robots.txt": "User-agent: *\nAllow: /\n", "/": '<script src="/app.js"></script>',
+                     "/app.js": 'var a="/docs/from-js.pdf"; var b="/docs/Big-Notes.pdf";'}
+        async def go():
+            j = ScanJob("j1", "https://s.example/", F(), depth=1, max_pages=10, delay_ms=0, allow_private=True)
+            j.delay = 0; j.start(); await j.task; return j
+        j = asyncio.run(go()); names = {p["filename"] for p in j.pdfs.values()}
+        self.assertEqual(names, {"from-js.pdf", "Big-Notes.pdf"})
+        self.assertEqual([p["filename"] for p in j.results(q="big")["pdfs"]], ["Big-Notes.pdf"])
+        self.assertEqual(len(j.results(min_kb=1)["pdfs"]), 0)   # 100-byte files are below 1 KB filter
+        self.assertIn("from-js.pdf", j.export_csv())

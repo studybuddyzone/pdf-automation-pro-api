@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import settings
@@ -37,7 +37,7 @@ async def api_key_guard(request, call_next):  # registered BEFORE CORS so CORS w
     p = request.url.path
     if settings.api_key and p.startswith("/api/") and p not in ("/api/health", "/api/download/stream") and request.method != "OPTIONS":
         key = request.headers.get("x-api-key", "")
-        if not key and p.startswith("/api/download/") and p.endswith("/file"):  # plain browser download link can't send headers
+        if not key and ((p.startswith("/api/download/") and p.endswith("/file")) or p.endswith("/export.csv")):  # plain browser download link can't send headers
             key = request.query_params.get("key", "")
         if not hmac.compare_digest(key, settings.api_key):
             return JSONResponse({"detail": "invalid or missing API key"}, status_code=401)
@@ -126,9 +126,15 @@ def scan_resume(scan_id: str): return _ctl(scan_id, "resume")
 @app.post("/api/scan/{scan_id}/cancel")
 def scan_cancel(scan_id: str): return _ctl(scan_id, "cancel")
 
-@app.get("/api/scan/{scan_id}/results")
-def scan_results(scan_id: str, status: Optional[str] = None):
-    return _scan(scan_id).results(status)
+@app.get("/api/scan/{scan_id}/results")   # optional filters: ?q=text&min_kb=10&max_kb=5000
+def scan_results(scan_id: str, status: Optional[str] = None, q: Optional[str] = Query(None, max_length=100),
+                 min_kb: Optional[int] = Query(None, ge=0), max_kb: Optional[int] = Query(None, ge=0)):
+    return _scan(scan_id).results(status, q, min_kb, max_kb)
+
+@app.get("/api/scan/{scan_id}/export.csv")   # all found PDFs as CSV (browser link works with ?key=API_KEY)
+def scan_export(scan_id: str):
+    return Response(_scan(scan_id).export_csv(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="pdfs-{scan_id}.csv"'})
 
 
 # ---------------- preview (only PDFs discovered by a scan -> not an open proxy) ----------------
