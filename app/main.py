@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from .config import settings
 from .fetcher import HttpxFetcher
 from .scanner import ScanJob
-from .google_scan import GoogleScanJob, make_serper_search
+from .google_scan import GoogleScanJob, CombinedScanJob, make_serper_search
 from .downloader import DownloadJob, cleanup, _is_pdf
 from . import safety
 from .streamzip import stream_zip
@@ -62,7 +62,7 @@ class StartReq(BaseModel):
     delay_ms: int = Field(1000, ge=0)
     respect_robots: bool = True      # accepted for compatibility; robots.txt is ALWAYS enforced
     same_domain_only: bool = True    # accepted for compatibility; crawling is ALWAYS same-site only
-    source: str = Field("crawler", pattern="^(crawler|google)$")   # google = discover PDFs via Google (Serper.dev)
+    source: str = Field("crawler", pattern="^(crawler|google|both)$")   # google = discover PDFs via Google (Serper.dev)
     google_api_key: Optional[str] = Field(None, max_length=200)
 
 
@@ -98,11 +98,12 @@ async def scan_start(req: StartReq):
         except ValueError as e: raise HTTPException(400, str(e))
     for old in sorted((j for j in SCANS.values() if j.state not in RUNNING), key=lambda j: j.created)[:-30]:
         SCANS.pop(old.id, None)
-    if req.source == "google":
+    if req.source in ("google", "both"):
         key = (req.google_api_key or settings.serper_api_key).strip()
-        if not key: raise HTTPException(400, "Google mode needs a Serper.dev API key (Settings, or SERPER_API_KEY on the server)")
-        job = GoogleScanJob(uuid.uuid4().hex[:12], url, app.state.fetcher, req.max_depth, req.max_pages, req.delay_ms,
-                            search_fn=make_serper_search(key))
+        if not key and req.source == "google": raise HTTPException(400, "Google mode needs a Serper.dev API key (Settings, or SERPER_API_KEY on the server)")
+        cls = CombinedScanJob if req.source == "both" else GoogleScanJob
+        job = cls(uuid.uuid4().hex[:12], url, app.state.fetcher, req.max_depth, req.max_pages, req.delay_ms,
+                  search_fn=make_serper_search(key) if key else None)
     else:
         job = ScanJob(uuid.uuid4().hex[:12], url, app.state.fetcher, req.max_depth, req.max_pages, req.delay_ms)
     SCANS[job.id] = job; job.start()

@@ -24,3 +24,16 @@ class GoogleTest(unittest.TestCase):
             j = GoogleScanJob("t2", "https://example.com", F(), 2, 100, 0, allow_private=True, search_fn=bad)
             j.start(); await j.task; return j
         self.assertEqual(asyncio.run(run()).state, "failed")
+
+class CombinedTest(unittest.TestCase):
+    def test_combined_without_key_still_runs_crawl(self):
+        from app.google_scan import CombinedScanJob
+        from app.scanner import ScanJob
+        async def fake_main(self): self.state = "done"
+        orig = ScanJob._main; ScanJob._main = fake_main
+        try:
+            async def run():
+                j = CombinedScanJob("t3", "https://example.com", F(), 2, 100, 0, allow_private=True, search_fn=None)
+                j.start(); await j.task; return j
+            self.assertEqual(asyncio.run(run()).state, "done")
+        finally: ScanJob._main = orig
