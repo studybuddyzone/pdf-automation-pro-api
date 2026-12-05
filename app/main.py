@@ -47,6 +47,14 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_me
                    expose_headers=["Content-Disposition"])
 
 
+@app.middleware("http")   # outermost: lets the https website talk to a backend running on the user's own PC (localhost)
+async def private_network_access(request, call_next):
+    resp = await call_next(request)
+    if request.headers.get("access-control-request-private-network"):
+        resp.headers["Access-Control-Allow-Private-Network"] = "true"
+    return resp
+
+
 class StartReq(BaseModel):
     url: str
     max_depth: int = Field(2, ge=0, le=10)
